@@ -20,8 +20,8 @@ struct Args {
     /// Folder with config.json, tokenizer.json and model.safetensors
     #[arg(short, long)]
     model: PathBuf,
-    /// Where to run it: cpu is the reference engine, cuda and simulator run the
-    /// compiled model
+    /// Where to run it: cpu is the reference engine. The compiled model runs on
+    /// cuda, runtime (our own, without CUDA) or simulator
     #[arg(short, long, default_value = "cpu")]
     device: String,
     /// The longest conversation a compiled model has room for, in tokens

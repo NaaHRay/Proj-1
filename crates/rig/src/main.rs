@@ -13,6 +13,7 @@ use engine::model::Model;
 use engine::safetensors::SafeTensors;
 use engine::session::CpuModel;
 use engine::tokenizer::Tokenizer;
+use rig::proof::Work;
 
 /// Check the engine and the compiler
 #[derive(Parser)]
@@ -29,7 +30,7 @@ enum Command {
     Compiled {
         #[command(flatten)]
         compare: Compare,
-        /// Where to run it: simulator or cuda
+        /// Where to run it: simulator, cuda, cuda-ptxas or runtime
         #[arg(short, long)]
         device: String,
         /// Only compare the first few tokens, and generate no text. For large
@@ -39,7 +40,7 @@ enum Command {
     },
     /// Run random programs, and compare the results bit by bit
     Fuzz {
-        /// Where to run them: simulator or cuda
+        /// Where to run them: simulator, cuda, cuda-ptxas or runtime
         #[arg(short, long)]
         device: String,
         #[arg(long, default_value_t = 10_000)]
@@ -47,6 +48,40 @@ enum Command {
         /// The number of the first program
         #[arg(long, default_value_t = 0)]
         first: u64,
+    },
+    /// Check a device one small step at a time. Start here with a new card
+    Steps {
+        /// What to check: simulator, cuda, cuda-ptxas or runtime
+        #[arg(short, long, default_value = "runtime")]
+        device: String,
+        /// At the end, crash a kernel on purpose to see the crash report
+        #[arg(long)]
+        crash: bool,
+    },
+    /// Run the same machine code through CUDA and through our own runtime, and
+    /// check that every bit of every result is the same
+    Proof {
+        /// How many random programs to run
+        #[arg(long, default_value_t = 1000)]
+        count: u64,
+        /// The folder of a model to run as well
+        #[arg(short, long)]
+        model: Option<PathBuf>,
+        /// The two devices to compare
+        #[arg(long, num_args = 2, default_values = ["cuda-ptxas", "runtime"])]
+        devices: Vec<String>,
+    },
+    /// Half of a proof. The proof command calls this itself
+    #[command(hide = true)]
+    Record {
+        #[arg(long)]
+        device: String,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        count: u64,
+        #[arg(long)]
+        model: Option<PathBuf>,
     },
     /// Show what the compiler makes of a model
     Show {
@@ -88,6 +123,32 @@ fn main() -> Result<()> {
             count,
             first,
         } => fuzz(&device, first, count),
+        Command::Steps { device, crash } => rig::steps::run(&device, crash),
+        Command::Proof {
+            count,
+            model,
+            devices,
+        } => {
+            let model = model.as_deref();
+            let work = Work {
+                programs: count,
+                model,
+            };
+            rig::proof::run([&devices[0], &devices[1]], &work)
+        }
+        Command::Record {
+            device,
+            file,
+            count,
+            model,
+        } => {
+            let model = model.as_deref();
+            let work = Work {
+                programs: count,
+                model,
+            };
+            rig::proof::record(&device, &file, &work)
+        }
         Command::Show { model, ptx } => show(&model, ptx),
     }
 }

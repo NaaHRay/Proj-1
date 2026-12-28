@@ -19,6 +19,8 @@ use engine::tokenizer::Tokenizer;
 use serde::Deserialize;
 
 pub mod fuzz;
+pub mod proof;
+pub mod steps;
 
 /// How well one intermediate result matches.
 pub struct Match {
