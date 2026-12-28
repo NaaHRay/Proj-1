@@ -1,0 +1,4 @@
+# Compile for the exact CPU doing the building, so the maths loops in ops.rs
+# use its widest vector instructions. The binary may not run on an older CPU.
+[build]
+rustflags = ["-C", "target-cpu=native"]
