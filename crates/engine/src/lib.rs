@@ -17,6 +17,7 @@ pub mod chat;
 pub mod config;
 pub mod model;
 pub mod ops;
+pub mod rng;
 pub mod rope;
 pub mod safetensors;
 pub mod sampler;

@@ -6,6 +6,8 @@ edition.workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+compiler.workspace = true
+device.workspace = true
 engine.workspace = true
 serde.workspace = true
 serde_json.workspace = true

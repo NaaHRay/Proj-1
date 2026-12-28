@@ -2,10 +2,12 @@
 
 use std::path::{Path, PathBuf};
 
+use device::model::CompiledModel;
+use device::simulator::Simulator;
 use engine::chat::{Message, prompt};
 use engine::model::Model;
 use engine::safetensors::SafeTensors;
-use engine::session::Session;
+use engine::session::{CpuModel, Session};
 use engine::tokenizer::Tokenizer;
 
 fn tiny() -> PathBuf {
@@ -16,10 +18,20 @@ fn reference() -> SafeTensors {
     SafeTensors::open(&tiny().join("reference/trace.safetensors")).unwrap()
 }
 
+fn compare_engine(model: &Model) -> Vec<rig::Match> {
+    let tokens = reference().tokens("input_ids").unwrap();
+    rig::compare_layers(&rig::trace_engine(model, &tokens), &reference()).unwrap()
+}
+
+/// The tiny model, compiled and running on the simulator.
+fn compiled(probe: bool) -> CompiledModel {
+    CompiledModel::load(&tiny(), Box::new(Simulator::default()), 128, probe).unwrap()
+}
+
 #[test]
 fn every_layer_matches_hugging_face() {
     let model = Model::load(&tiny()).unwrap();
-    for result in rig::compare_layers(&model, &reference()).unwrap() {
+    for result in compare_engine(&model) {
         assert!(
             result.error < 1e-4,
             "{} is off by {}",
@@ -32,7 +44,7 @@ fn every_layer_matches_hugging_face() {
 #[test]
 fn generation_matches_hugging_face() {
     let model = Model::load(&tiny()).unwrap();
-    let (ours, theirs) = rig::compare_generation(&model, &reference()).unwrap();
+    let (ours, theirs) = rig::compare_generation(CpuModel::new(&model), &reference()).unwrap();
     assert_eq!(ours, theirs);
 }
 
@@ -42,6 +54,45 @@ fn tokenizer_matches_hugging_face() {
     let cases = rig::load_token_cases(&tiny().join("reference/tokens.json")).unwrap();
     for case in &cases {
         assert_eq!(tokenizer.encode(&case.text), case.tokens, "{:?}", case.text);
+    }
+}
+
+#[test]
+fn every_compiled_layer_matches_hugging_face() {
+    let tokens = reference().tokens("input_ids").unwrap();
+    let trace = rig::trace_compiled(&mut compiled(true), &tokens).unwrap();
+    for result in rig::compare_layers(&trace, &reference()).unwrap() {
+        assert!(
+            result.error < 1e-4,
+            "{} is off by {}",
+            result.name,
+            result.error
+        );
+    }
+}
+
+/// Without probes, much more is fused. The text must stay the same.
+#[test]
+fn compiled_generation_matches_hugging_face() {
+    let (ours, theirs) = rig::compare_generation(compiled(false), &reference()).unwrap();
+    assert_eq!(ours, theirs);
+}
+
+#[test]
+fn compiled_model_can_go_back_to_earlier_text() {
+    let mut session = Session::new(compiled(false));
+    session.read(&[5, 6, 7, 8, 9]).unwrap();
+    for next in [&[5, 6, 7, 20, 21][..], &[5, 6], &[30]] {
+        let fresh = Session::new(compiled(false)).read(next).unwrap();
+        assert_eq!(session.read(next).unwrap(), fresh, "{next:?}");
+    }
+}
+
+#[test]
+fn random_programs_agree_in_all_languages() {
+    let mut device: Box<dyn device::Device> = Box::new(Simulator::default());
+    for seed in 0..2000 {
+        device = rig::fuzz::check(seed, device).unwrap();
     }
 }
 
@@ -63,7 +114,7 @@ fn a_planted_bug_is_found_where_it_is() {
 
     let model = Model::load(&broken).unwrap();
     std::fs::remove_dir_all(&broken).unwrap();
-    let results = rig::compare_layers(&model, &reference()).unwrap();
+    let results = compare_engine(&model);
     let first = results.iter().find(|result| result.error > 1e-4).unwrap();
     assert_eq!(first.name, "model.layers.0.self_attn.o_proj");
 }
@@ -72,10 +123,10 @@ fn a_planted_bug_is_found_where_it_is() {
 #[test]
 fn session_reuses_shared_text_correctly() {
     let model = Model::load(&tiny()).unwrap();
-    let mut session = Session::new(&model);
+    let mut session = Session::new(CpuModel::new(&model));
     session.read(&[5, 6, 7, 8, 9]).unwrap();
     for next in [&[5, 6, 7, 20, 21][..], &[5, 6], &[5, 6], &[30]] {
-        let fresh = Session::new(&model).read(next).unwrap();
+        let fresh = Session::new(CpuModel::new(&model)).read(next).unwrap();
         assert_eq!(session.read(next).unwrap(), fresh, "{next:?}");
     }
 }
@@ -83,12 +134,16 @@ fn session_reuses_shared_text_correctly() {
 #[test]
 fn session_refuses_text_that_does_not_fit() {
     let model = Model::load(&tiny()).unwrap();
-    let mut session = Session::new(&model);
+    let mut session = Session::new(CpuModel::new(&model));
     session.read(&vec![1; model.config.max_positions]).unwrap();
     assert_eq!(session.space_left(), 0);
     assert!(session.write(1).is_err());
-    assert!(Session::new(&model).read(&[]).is_err());
-    assert!(Session::new(&model).read(&[u32::MAX]).is_err());
+    assert!(Session::new(CpuModel::new(&model)).read(&[]).is_err());
+    assert!(
+        Session::new(CpuModel::new(&model))
+            .read(&[u32::MAX])
+            .is_err()
+    );
 }
 
 /// The expected text is what Qwen's own chat template produces.

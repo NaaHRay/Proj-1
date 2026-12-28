@@ -5,18 +5,65 @@ use anyhow::{Result, ensure};
 use crate::cache::KvCache;
 use crate::model::Model;
 
-pub struct Session<'a> {
+/// A model that is ready to run, on whatever hardware.
+pub trait LanguageModel {
+    /// The longest text it can handle, in tokens.
+    fn max_positions(&self) -> usize;
+    fn vocab_size(&self) -> usize;
+    /// Runs one token. The model remembers the tokens at earlier positions, and
+    /// forgets any at this position or later.
+    fn run(&mut self, token: u32, position: usize) -> Result<()>;
+    /// Scores every token as the one to follow the last one that was run.
+    fn logits(&mut self) -> Result<Vec<f32>>;
+}
+
+/// The reference engine as a [`LanguageModel`].
+pub struct CpuModel<'a> {
     model: &'a Model,
     cache: KvCache,
-    /// The tokens in `cache`, in order.
+    hidden: Vec<f32>,
+}
+
+impl<'a> CpuModel<'a> {
+    pub fn new(model: &'a Model) -> Self {
+        Self {
+            model,
+            cache: KvCache::new(&model.config),
+            hidden: Vec::new(),
+        }
+    }
+}
+
+impl LanguageModel for CpuModel<'_> {
+    fn max_positions(&self) -> usize {
+        self.model.config.max_positions
+    }
+
+    fn vocab_size(&self) -> usize {
+        self.model.config.vocab_size
+    }
+
+    fn run(&mut self, token: u32, position: usize) -> Result<()> {
+        self.cache.truncate(position);
+        self.hidden = self.model.forward(token, &mut self.cache);
+        Ok(())
+    }
+
+    fn logits(&mut self) -> Result<Vec<f32>> {
+        Ok(self.model.logits(&self.hidden))
+    }
+}
+
+pub struct Session<'a> {
+    model: Box<dyn LanguageModel + 'a>,
+    /// The tokens the model remembers, in order.
     tokens: Vec<u32>,
 }
 
 impl<'a> Session<'a> {
-    pub fn new(model: &'a Model) -> Self {
+    pub fn new(model: impl LanguageModel + 'a) -> Self {
         Self {
-            cache: KvCache::new(&model.config),
-            model,
+            model: Box::new(model),
             tokens: Vec::new(),
         }
     }
@@ -35,38 +82,36 @@ impl<'a> Session<'a> {
             .count();
         // Always run the last token, because its result is what gets scored.
         let keep = same.min(prompt.len() - 1);
-        self.cache.truncate(keep);
         self.tokens.truncate(keep);
-
-        let mut hidden = Vec::new();
         for token in &prompt[keep..] {
-            hidden = self.step(*token)?;
+            self.step(*token)?;
         }
-        Ok(self.model.logits(&hidden))
+        self.model.logits()
     }
 
     /// Adds one token to the text, and scores what comes next.
     pub fn write(&mut self, token: u32) -> Result<Vec<f32>> {
-        let hidden = self.step(token)?;
-        Ok(self.model.logits(&hidden))
+        self.step(token)?;
+        self.model.logits()
     }
 
     /// How many more tokens fit.
     pub fn space_left(&self) -> usize {
-        self.model.config.max_positions - self.tokens.len()
+        self.model.max_positions() - self.tokens.len()
     }
 
-    fn step(&mut self, token: u32) -> Result<Vec<f32>> {
+    fn step(&mut self, token: u32) -> Result<()> {
         ensure!(
             self.space_left() > 0,
             "the text is longer than the {} tokens this model can handle",
-            self.model.config.max_positions
+            self.model.max_positions()
         );
         ensure!(
-            (token as usize) < self.model.config.vocab_size,
+            (token as usize) < self.model.vocab_size(),
             "token {token} is outside the model's vocabulary"
         );
+        self.model.run(token, self.tokens.len())?;
         self.tokens.push(token);
-        Ok(self.model.forward(token, &mut self.cache))
+        Ok(())
     }
 }
