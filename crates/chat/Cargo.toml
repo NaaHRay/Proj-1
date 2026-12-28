@@ -6,4 +6,5 @@ edition.workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+device.workspace = true
 engine.workspace = true

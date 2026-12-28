@@ -1,6 +1,7 @@
 //! Picks the next token from the model's scores.
 
 use crate::ops::softmax;
+use crate::rng::Rng;
 
 pub struct Sampler {
     /// 0 always takes the best token. Higher values take more risks.
@@ -19,7 +20,7 @@ impl Sampler {
             temperature,
             top_k,
             top_p,
-            rng: Rng(seed),
+            rng: Rng::new(seed),
         }
     }
 
@@ -53,7 +54,7 @@ impl Sampler {
         }
 
         // Lay the shares end to end and see where a random point lands.
-        let mut point = self.rng.next() * total;
+        let mut point = self.rng.next_f32() * total;
         for (token, share) in tokens.iter().zip(&shares[..kept]) {
             point -= share;
             if point < 0.0 {
@@ -73,23 +74,6 @@ pub fn best(logits: &[f32]) -> u32 {
         }
     }
     best as u32
-}
-
-/// SplitMix64, a tiny random number generator. Good enough for picking words,
-/// not for anything secret.
-struct Rng(u64);
-
-impl Rng {
-    /// A random number from 0 up to, but not including, 1.
-    fn next(&mut self) -> f32 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^= z >> 31;
-        // An f32 holds 24 bits exactly, so use the top 24.
-        (z >> 40) as f32 / (1u64 << 24) as f32
-    }
 }
 
 #[cfg(test)]

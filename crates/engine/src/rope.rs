@@ -16,8 +16,8 @@ pub struct Rope {
 
 /// The turns for one position, ready to apply to any number of vectors.
 pub struct Rotation {
-    cos: Vec<f32>,
-    sin: Vec<f32>,
+    pub cos: Vec<f32>,
+    pub sin: Vec<f32>,
 }
 
 impl Rope {

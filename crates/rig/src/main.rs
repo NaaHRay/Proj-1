@@ -1,16 +1,66 @@
-//! Checks the engine against a reference made by `scripts/reference.py`.
+//! Checks the engine, the compiler and the devices.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use anyhow::{Result, ensure};
-use clap::Parser;
+use clap::{Args, Parser, Subcommand};
+use compiler::program::{Program, compile};
+use compiler::{ptx, qwen3};
+use device::model::CompiledModel;
+use engine::config::Config;
 use engine::model::Model;
 use engine::safetensors::SafeTensors;
+use engine::session::CpuModel;
 use engine::tokenizer::Tokenizer;
 
-/// Check the engine against Hugging Face's results
+/// Check the engine and the compiler
 #[derive(Parser)]
-struct Args {
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Compare the reference engine with Hugging Face
+    Engine(Compare),
+    /// Compare the compiled model with Hugging Face
+    Compiled {
+        #[command(flatten)]
+        compare: Compare,
+        /// Where to run it: simulator or cuda
+        #[arg(short, long)]
+        device: String,
+        /// Only compare the first few tokens, and generate no text. For large
+        /// models on the simulator, which is slow
+        #[arg(long)]
+        tokens: Option<usize>,
+    },
+    /// Run random programs, and compare the results bit by bit
+    Fuzz {
+        /// Where to run them: simulator or cuda
+        #[arg(short, long)]
+        device: String,
+        #[arg(long, default_value_t = 10_000)]
+        count: u64,
+        /// The number of the first program
+        #[arg(long, default_value_t = 0)]
+        first: u64,
+    },
+    /// Show what the compiler makes of a model
+    Show {
+        /// The model's folder; only config.json is needed
+        #[arg(short, long)]
+        model: PathBuf,
+        /// Print the PTX code, ready for ptxas, instead of a summary
+        #[arg(long)]
+        ptx: bool,
+    },
+}
+
+#[derive(Args)]
+struct Compare {
     /// The model's folder
     #[arg(short, long)]
     model: PathBuf,
@@ -26,10 +76,25 @@ struct Args {
 }
 
 fn main() -> Result<()> {
-    let args = Args::parse();
+    match Cli::parse().command {
+        Command::Engine(compare) => check_engine(&compare),
+        Command::Compiled {
+            compare,
+            device,
+            tokens,
+        } => check_compiled(&compare, &device, tokens),
+        Command::Fuzz {
+            device,
+            count,
+            first,
+        } => fuzz(&device, first, count),
+        Command::Show { model, ptx } => show(&model, ptx),
+    }
+}
 
-    let cases = rig::load_token_cases(&args.reference.join("tokens.json"))?;
-    let wrong = rig::wrong_tokens(&Tokenizer::load(&args.model)?, &cases);
+fn check_engine(compare: &Compare) -> Result<()> {
+    let cases = rig::load_token_cases(&compare.reference.join("tokens.json"))?;
+    let wrong = rig::wrong_tokens(&Tokenizer::load(&compare.model)?, &cases);
     if let Some(case) = wrong.first() {
         println!("first wrong text: {:?}", case.text);
     }
@@ -39,42 +104,122 @@ fn main() -> Result<()> {
         cases.len()
     );
 
-    let model = Model::load(&args.model)?;
-    let reference = SafeTensors::open(&args.reference.join("trace.safetensors"))?;
-    let matches = rig::compare_layers(&model, &reference)?;
-    if args.verbose {
-        for result in &matches {
-            println!("  {:<48} {:.1e}", result.name, result.error);
-        }
-    }
-    let drift = matches.iter().find(|result| result.error > args.tolerance);
-    match drift {
-        Some(result) => println!(
-            "layers: {} drifts first, by {:.1e}",
-            result.name, result.error
-        ),
-        None => {
-            let worst = matches.iter().max_by(|a, b| a.error.total_cmp(&b.error));
-            let worst = worst.expect("a model has at least one result");
-            println!(
-                "layers: all {} results match; the worst is {}, off by {:.1e}",
-                matches.len(),
-                worst.name,
-                worst.error
-            );
-        }
+    let model = Model::load(&compare.model)?;
+    let reference = compare.trace()?;
+    let trace = rig::trace_engine(&model, &reference.tokens("input_ids")?);
+    let layers = compare.check_layers(&trace, &reference)?;
+    let text = check_text(rig::compare_generation(CpuModel::new(&model), &reference)?);
+    ensure!(
+        wrong.is_empty() && layers && text,
+        "the engine does not match the reference"
+    );
+    Ok(())
+}
+
+fn check_compiled(compare: &Compare, device: &str, tokens: Option<usize>) -> Result<()> {
+    let reference = compare.trace()?;
+    let mut input = reference.tokens("input_ids")?;
+    // Just enough room for the whole text.
+    let capacity = input.len() + reference.tokens("generated")?.len();
+    let load = |probe| CompiledModel::load(&compare.model, device::open(device)?, capacity, probe);
+
+    input.truncate(tokens.unwrap_or(input.len()));
+    ensure!(!input.is_empty(), "nothing to compare");
+    let trace = rig::trace_compiled(&mut load(true)?, &input)?;
+    let layers = compare.check_layers(&trace, &reference)?;
+    let text = match tokens {
+        // Without probes, this is the program that is meant for real use.
+        None => check_text(rig::compare_generation(load(false)?, &reference)?),
+        Some(_) => true,
+    };
+    ensure!(
+        layers && text,
+        "the compiled model does not match the reference"
+    );
+    Ok(())
+}
+
+impl Compare {
+    fn trace(&self) -> Result<SafeTensors> {
+        SafeTensors::open(&self.reference.join("trace.safetensors"))
     }
 
-    let (ours, theirs) = rig::compare_generation(&model, &reference)?;
+    /// Prints how well the intermediate results match. True if they all do.
+    fn check_layers(&self, trace: &rig::Trace, reference: &SafeTensors) -> Result<bool> {
+        let matches = rig::compare_layers(trace, reference)?;
+        if self.verbose {
+            for result in &matches {
+                println!("  {:<48} {:.1e}", result.name, result.error);
+            }
+        }
+        if let Some(drift) = matches.iter().find(|result| result.error > self.tolerance) {
+            println!(
+                "layers: {} drifts first, by {:.1e}",
+                drift.name, drift.error
+            );
+            return Ok(false);
+        }
+        let worst = matches.iter().max_by(|a, b| a.error.total_cmp(&b.error));
+        let worst = worst.expect("a model has at least one result");
+        println!(
+            "layers: all {} results match; the worst is {}, off by {:.1e}",
+            matches.len(),
+            worst.name,
+            worst.error
+        );
+        Ok(true)
+    }
+}
+
+/// Prints how much of the text matches. True if all of it does.
+fn check_text((ours, theirs): (Vec<u32>, Vec<u32>)) -> bool {
     let same = ours.iter().zip(&theirs).take_while(|(a, b)| a == b).count();
     println!(
         "generation: the first {same} of {} tokens match",
         theirs.len()
     );
+    ours == theirs
+}
 
-    ensure!(
-        wrong.is_empty() && drift.is_none() && ours == theirs,
-        "the engine does not match the reference"
+fn fuzz(device: &str, first: u64, count: u64) -> Result<()> {
+    let mut device = device::open(device)?;
+    let started = Instant::now();
+    for seed in first..first + count {
+        device = rig::fuzz::check(seed, device)?;
+    }
+    println!(
+        "all {count} random programs agree, bit for bit ({:.0} s)",
+        started.elapsed().as_secs_f32()
     );
     Ok(())
+}
+
+fn show(model: &Path, ptx: bool) -> Result<()> {
+    let program = compile(&qwen3::graph(&Config::load(model)?, 4096, false));
+    if ptx {
+        print!("{}", ptx::module(&program.functions));
+    } else {
+        summarise(&program);
+    }
+    Ok(())
+}
+
+fn summarise(program: &Program) {
+    for (index, function) in program.functions.iter().enumerate() {
+        let uses = program.launches.iter().filter(|l| l.function == index);
+        println!(
+            "{}, launched {} times per token:",
+            function.name,
+            uses.count()
+        );
+        for line in function.comment.lines() {
+            println!("    {line}");
+        }
+    }
+    println!(
+        "\n{} different kernels, {} launches per token, {} KB for intermediate results",
+        program.functions.len(),
+        program.launches.len(),
+        program.shared_bytes / 1000
+    );
 }

@@ -6,19 +6,27 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use clap::Parser;
+use device::model::CompiledModel;
 use engine::chat::{Message, prompt};
 use engine::config::GenerationConfig;
 use engine::model::Model;
 use engine::sampler::Sampler;
-use engine::session::Session;
+use engine::session::{CpuModel, Session};
 use engine::tokenizer::Tokenizer;
 
-/// Talk to a Qwen3 model running on the CPU.
+/// Talk to a Qwen3 model.
 #[derive(Parser)]
 struct Args {
     /// Folder with config.json, tokenizer.json and model.safetensors
     #[arg(short, long)]
     model: PathBuf,
+    /// Where to run it: cpu is the reference engine, cuda and simulator run the
+    /// compiled model
+    #[arg(short, long, default_value = "cpu")]
+    device: String,
+    /// The longest conversation a compiled model has room for, in tokens
+    #[arg(long, default_value_t = 4096)]
+    capacity: usize,
     /// Answer this one message and exit, instead of starting a conversation
     #[arg(short, long)]
     prompt: Option<String>,
@@ -54,7 +62,20 @@ fn main() -> Result<()> {
     let started = Instant::now();
     let tokenizer = Tokenizer::load(&args.model)?;
     let defaults = GenerationConfig::load(&args.model)?;
-    let model = Model::load(&args.model)?;
+    let model;
+    let session = if args.device == "cpu" {
+        model = Model::load(&args.model)?;
+        Session::new(CpuModel::new(&model))
+    } else {
+        let device = device::open(&args.device)?;
+        let probe = false;
+        Session::new(CompiledModel::load(
+            &args.model,
+            device,
+            args.capacity,
+            probe,
+        )?)
+    };
     eprintln!("[loaded in {:.1} s]", started.elapsed().as_secs_f32());
 
     let seed = match args.seed {
@@ -63,7 +84,7 @@ fn main() -> Result<()> {
     };
     let mut chat = Chat {
         tokenizer: &tokenizer,
-        session: Session::new(&model),
+        session,
         sampler: Sampler::new(
             args.temperature.unwrap_or(defaults.temperature),
             defaults.top_k,
