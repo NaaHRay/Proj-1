@@ -7,7 +7,7 @@ own GPU runtime.
 |---|---|
 | Reference engine (CPU) | Works, and matches Hugging Face |
 | Compiler | Works in simulation; not yet run on a real card |
-| GPU runtime | Not started; for now the compiled model uses NVIDIA's CUDA |
+| GPU runtime | Written, and works against a stand-in for the card; not yet run on a real one |
 | Test rig | Checks all of the above |
 
 ## Run it
@@ -25,7 +25,8 @@ question and exit, or `--help` to see the rest.
 
 The reference engine runs by default. Add `--device cuda` to run the compiled
 model on an NVIDIA card instead. That needs only NVIDIA's driver, not the CUDA
-toolkit.
+toolkit. `--device runtime` does the same through this project's own runtime. Do
+the steps in [The runtime](#the-runtime) before you try that.
 
 ## Check it
 
@@ -45,6 +46,50 @@ cargo run --release -p rig -- compiled --device cuda --model tests/tiny --refere
 
 With `--device simulator` they need no card. The simulator runs the same GPU
 instructions on the CPU.
+
+### The runtime
+
+The runtime talks to NVIDIA's kernel driver by itself, without CUDA. A mistake
+in it can freeze the card, and with it the screen. So save your work, and connect
+from a second computer with `ssh` if you can.
+
+It needs:
+
+- a card of the RTX 40 generation
+- Linux running directly on the computer. Windows does not work, not even with
+  WSL, because the driver is a different one there
+- a driver from version 550.54 up to the 621 series. `cat
+  /sys/module/nvidia/version` shows yours
+- `ptxas`, NVIDIA's tool that turns the compiler's output into machine code. It
+  is part of the CUDA toolkit, from version 11.8 on, and `pip install
+  nvidia-cuda-nvcc` gets it without the rest (it is then in Python's folder
+  `site-packages/nvidia/cu13/bin`). If it is not on the `PATH`, set `PTXAS` to
+  where it is
+
+Do these in order, and stop at the first one that fails:
+
+```sh
+# one small step at a time; the last line shows which one failed or froze
+cargo run --release -p rig -- steps
+# the same, and then a kernel that crashes on purpose, to see the report
+cargo run --release -p rig -- steps --crash
+# random programs through CUDA and through the runtime: every bit must match
+cargo run --release -p rig -- proof
+# the same with the tiny model as well, and then with the real one
+cargo run --release -p rig -- proof --model tests/tiny
+cargo run --release -p rig -- proof --count 0 --model models/qwen3-0.6b
+```
+
+The proof gives both sides the same machine code. It runs each side as a program
+of its own, and checks that CUDA was not loaded on our side.
+
+Two more checks need no card, but are not part of `cargo test`, because they need
+files from NVIDIA:
+
+- `crates/runtime/tests/headers.rs` compares every number and struct with
+  NVIDIA's own files.
+- `crates/rig/tests/stand_in_card.rs` runs the runtime against a pretend driver
+  and card.
 
 ### The real model
 
@@ -72,12 +117,14 @@ This prints every GPU program as a formula. Add `--ptx` for the code itself.
 
 ## Read it
 
-Start with `crates/engine/src/lib.rs`, then `crates/compiler/src/lib.rs`. Both
-list their files in reading order.
+Start with `crates/engine/src/lib.rs`, then `crates/compiler/src/lib.rs`, then
+`crates/runtime/src/lib.rs`. Each lists its files in reading order.
 
 - `crates/engine`: the reference engine, the tokenizer and the chat format
 - `crates/compiler`: turns the model into GPU programs
 - `crates/device`: runs those programs, on a card or in the simulator
+- `crates/runtime`: gets memory from the card and starts programs on it, without
+  CUDA
 - `crates/chat`: the terminal chat
 - `crates/rig`: all the checks
 - `scripts`: the Hugging Face side, and the maker of the tiny test model
@@ -90,4 +137,14 @@ list their files in reading order.
 - Prompts are read one token at a time, which is simple but slow.
 - The compiler aims for correct code first. It does not split long sums between
   threads yet, which a fast version will need.
-- Linux and macOS only, because of how the weights file is read.
+- The runtime uses one card and one queue, and waits for each kernel before it
+  starts the next.
+- Linux only, because the runtime uses system calls that only Linux has. All but
+  the runtime should also work under Windows with WSL.
+
+## Thanks
+
+NVIDIA publishes the source of its kernel driver, and descriptions of some of
+the card's commands, but not how to use them together. I learned that from two
+projects that did it before: [tinygrad](https://github.com/tinygrad/tinygrad) and
+[Sounio](https://github.com/Sounio-lang/sounio).

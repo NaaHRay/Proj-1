@@ -13,13 +13,15 @@ use anyhow::{Context, Result, bail, ensure};
 use compiler::ptx::{self, BLOCK, Function};
 use libloading::Library;
 
-use crate::{Argument, Device};
+use crate::{Argument, Device, ptxas};
 
 /// Handles that CUDA gives out. What they point to is its own business.
 type Handle = *mut c_void;
 
 pub struct Cuda {
     library: Library,
+    /// Whether to run `ptxas` ourselves, instead of leaving that to CUDA.
+    use_ptxas: bool,
     module: Option<Handle>,
     functions: Vec<Handle>,
     allocations: Vec<u64>,
@@ -43,7 +45,7 @@ macro_rules! call {
 
 impl Cuda {
     /// Connects to the first NVIDIA card.
-    pub fn open() -> Result<Self> {
+    pub fn open(use_ptxas: bool) -> Result<Self> {
         // SAFETY: loading NVIDIA's driver library runs only its own start-up code.
         let library = unsafe { Library::new("libcuda.so.1") }
             .context("no NVIDIA driver found (libcuda.so.1)")?;
@@ -64,6 +66,7 @@ impl Cuda {
         eprintln!("[using {name} through CUDA]");
         Ok(Self {
             library,
+            use_ptxas,
             module: None,
             functions: Vec::new(),
             allocations: Vec::new(),
@@ -87,7 +90,15 @@ impl Device for Cuda {
         const ERROR_LOG_BUFFER_SIZE_BYTES: c_int = 6;
 
         self.unload()?;
-        let text = CString::new(ptx::module(functions))?;
+        if functions.is_empty() {
+            return Ok(());
+        }
+        // CUDA accepts both, and notices by itself which one it got.
+        let code = if self.use_ptxas {
+            ptxas::assemble(functions)?
+        } else {
+            CString::new(ptx::module(functions))?.into_bytes_with_nul()
+        };
         let mut log = vec![0u8; 16 * 1024];
         let mut options = [ERROR_LOG_BUFFER, ERROR_LOG_BUFFER_SIZE_BYTES];
         // The size is passed as if it were a pointer. That is how CUDA wants it.
@@ -95,7 +106,7 @@ impl Device for Cuda {
         let mut module: Handle = null_mut();
         let loaded = call!(self.library, cuModuleLoadDataEx(
             &mut module => *mut Handle,
-            text.as_ptr().cast() => *const c_void,
+            code.as_ptr().cast() => *const c_void,
             options.len() as c_uint => c_uint,
             options.as_mut_ptr() => *mut c_int,
             values.as_mut_ptr() => *mut Handle,

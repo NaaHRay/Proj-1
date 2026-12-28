@@ -9,3 +9,4 @@ compiler.workspace = true
 engine.workspace = true
 libloading.workspace = true
 rayon.workspace = true
+runtime.workspace = true
